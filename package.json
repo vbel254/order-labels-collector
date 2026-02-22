@@ -1,0 +1,7 @@
+{
+  "name": "order-labels-collector",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/*.test.js"
+  }
+}
