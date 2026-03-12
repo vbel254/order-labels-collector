@@ -60,9 +60,10 @@ function renderOrders(orders) {
     const unknownServiceNote = isKnownService
       ? ''
       : '<div class="order-info muted">Доставка пока не реализована в расширении.</div>';
+    const titleHtml = buildItemsHtml(order.items, productName, index + 1);
 
     card.innerHTML = `
-      <div class="order-title">${index + 1}. ${escapeHtml(productName)}</div>
+      <div class="order-title">${titleHtml}</div>
       <div class="order-info"><strong>Доставка:</strong> ${escapeHtml(service)}</div>
       <div class="order-info"><strong>Номер отправления:</strong> ${tracking ? escapeHtml(tracking) : '<span class="muted">Не найден</span>'}</div>
       ${unknownServiceNote}
@@ -165,6 +166,14 @@ function preparePrintLayout() {
       html, body { width: ${width}px; }
     }
   `;
+}
+
+function buildItemsHtml(items, fallbackName, num) {
+  if (!Array.isArray(items) || !items.length) {
+    return `${num}. ${escapeHtml(fallbackName)}`;
+  }
+  const lines = items.map((item) => `${item.qty}×${escapeHtml(item.name)}`);
+  return `${num}.<br>${lines.join('<br>')}`;
 }
 
 function cleanTracking(text) {

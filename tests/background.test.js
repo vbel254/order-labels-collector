@@ -82,12 +82,14 @@ function createChromeMock() {
   };
 }
 
-function loadBackground() {
+function loadBackground(options = {}) {
   const chrome = createChromeMock();
+  const extraExports = Array.isArray(options.exportNames) ? options.exportNames : [];
+  const fetchImpl = options.fetchImpl || (async () => ({ ok: false, text: async () => '' }));
   const loaded = loadScript(BACKGROUND_PATH, {
     globals: {
       chrome,
-      fetch: async () => ({ ok: false, text: async () => '' }),
+      fetch: fetchImpl,
       Date,
       Math,
       Promise,
@@ -96,12 +98,15 @@ function loadBackground() {
     exportNames: [
       'shouldResolveTracking',
       'extractTrackingFromText',
+      'extractItemsFromHtml',
       'htmlToText',
       'cleanDigits',
       'isValidAvitoTracking',
       'isValidFivePostTracking',
+      'shouldUpdateTracking',
       'formatBadgeCount',
-      'updateBadgeFromOrders'
+      'updateBadgeFromOrders',
+      ...extraExports
     ]
   });
 
@@ -195,4 +200,81 @@ test('updateBadgeFromOrders выставляет badge по количеству
 
   await bg.updateBadgeFromOrders([]);
   assert.equal(chrome.__badgeState.text, '');
+});
+
+test('extractItemsFromHtml достает товар, даже если между именем и ценой длинный фрагмент', () => {
+  const { exports: bg } = loadBackground();
+  const bridge = '<div class="x">'.padEnd(1500, 'x') + '</div>';
+  const html = `<span class="name">Принтер Xiaomi Portable Photo Printer 1S</span>${bridge}<span>1 × 5100 ₽</span>`;
+
+  const items = JSON.parse(JSON.stringify(bg.extractItemsFromHtml(html)));
+  assert.deepEqual(items, [{ name: 'Принтер Xiaomi Portable Photo Printer 1S', qty: 1 }]);
+});
+
+test('extractItemsFromHtml суммирует одинаковые товары', () => {
+  const { exports: bg } = loadBackground();
+  const html = `
+    <div><span>Товар A</span><span>1 × 100 ₽</span></div>
+    <div><span>Товар A</span><span>2 × 300 ₽</span></div>
+    <div><span>Товар B</span><span>3 × 500 ₽</span></div>
+  `;
+
+  const items = JSON.parse(JSON.stringify(bg.extractItemsFromHtml(html)));
+  assert.deepEqual(items, [
+    { name: 'Товар A', qty: 3 },
+    { name: 'Товар B', qty: 3 }
+  ]);
+});
+
+test('resolveByFetch оставляет задачу на tab-проход, когда нужен полный заход в заказ', async () => {
+  const { exports: bg } = loadBackground({
+    exportNames: ['resolveByFetch'],
+    fetchImpl: async () => ({
+      ok: true,
+      text: async () => '<div><span>Товар A</span><span>1 × 100 ₽</span></div>'
+    })
+  });
+
+  const orders = [
+    {
+      orderUrl: 'https://www.avito.ru/orders/1',
+      service: 'Авито',
+      trackingNumber: '123456789'
+    }
+  ];
+  const tasks = [
+    {
+      index: 0,
+      url: orders[0].orderUrl,
+      service: orders[0].service,
+      needsTracking: false,
+      needsOrderPage: true
+    }
+  ];
+
+  let resolvedByFetch = 0;
+  const unresolved = await bg.resolveByFetch(tasks, orders, (increment) => {
+    resolvedByFetch += increment;
+  }, null);
+
+  assert.equal(resolvedByFetch, 0);
+  assert.equal(unresolved.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(orders[0].items)), [{ name: 'Товар A', qty: 1 }]);
+});
+
+test('shouldUpdateTracking не затирает трек из листинга для служб без добора tracking', () => {
+  const { exports: bg } = loadBackground();
+
+  assert.equal(
+    bg.shouldUpdateTracking({ needsTracking: false }, 'A1234567', '1234567'),
+    false
+  );
+  assert.equal(
+    bg.shouldUpdateTracking({ needsTracking: true }, 'A1234567', '1234567'),
+    true
+  );
+  assert.equal(
+    bg.shouldUpdateTracking({ needsTracking: true }, '1234567', '1234567'),
+    false
+  );
 });

@@ -7,6 +7,7 @@ const TAB_OPEN_MIN_DELAY_MS = 350;
 const TAB_OPEN_MAX_DELAY_MS = 900;
 const RETRY_JITTER_MIN_MS = 60;
 const RETRY_JITTER_MAX_MS = 220;
+const ALWAYS_OPEN_ORDER_PAGE = true;
 const BADGE_BG_COLOR = '#0f7a5a';
 const BADGE_TEXT_COLOR = '#ffffff';
 
@@ -169,11 +170,13 @@ async function startAvitoResolveJob() {
 
     const tasks = orders
       .map((order, index) => ({ order, index }))
-      .filter((item) => shouldResolveTracking(item.order))
+      .filter((item) => !!item.order.orderUrl)
       .map((item) => ({
         index: item.index,
         url: item.order.orderUrl,
-        service: item.order.service || ''
+        service: item.order.service || '',
+        needsTracking: shouldResolveTracking(item.order),
+        needsOrderPage: ALWAYS_OPEN_ORDER_PAGE
       }));
 
     if (!tasks.length) {
@@ -204,10 +207,19 @@ async function startAvitoResolveJob() {
         for (const task of unresolved) {
           if (isJobCancelled(jobContext)) break;
           await setJobStatus({ status: 'running', total, done, current: task.index });
-          const tracking = await fetchTrackingByTab(task.url, worker, task.service, jobContext);
+          const details = await fetchOrderDetailsByTab(task.url, worker, task.service, jobContext, task.needsTracking);
           if (isJobCancelled(jobContext)) break;
-          if (tracking) {
-            orders[task.index].trackingNumber = tracking;
+          let tabChanged = false;
+          if (shouldUpdateTracking(task, orders[task.index].trackingNumber, details.tracking)) {
+            orders[task.index].trackingNumber = details.tracking;
+            tabChanged = true;
+          }
+          const normalizedTabItems = normalizeItems(details.items);
+          if (normalizedTabItems.length && !areItemsEqual(orders[task.index].items, normalizedTabItems)) {
+            orders[task.index].items = normalizedTabItems;
+            tabChanged = true;
+          }
+          if (tabChanged) {
             await saveOrdersToStorage(orders);
           }
           done += 1;
@@ -271,14 +283,27 @@ async function resolveByFetch(tasks, orders, onResolved, jobContext) {
       const task = queue.shift();
       if (!task) return;
 
-      const tracking = await fetchTrackingByRequest(task.url, task.service, jobContext);
+      const result = await fetchOrderDetails(task.url, task.service, jobContext);
       if (isJobCancelled(jobContext)) return;
-      if (tracking) {
-        orders[task.index].trackingNumber = tracking;
+
+      let changed = false;
+      const normalizedFetchItems = normalizeItems(result.items);
+      if (normalizedFetchItems.length && !areItemsEqual(orders[task.index].items, normalizedFetchItems)) {
+        orders[task.index].items = normalizedFetchItems;
+        changed = true;
+      }
+      if (shouldUpdateTracking(task, orders[task.index].trackingNumber, result.tracking)) {
+        orders[task.index].trackingNumber = result.tracking;
+        changed = true;
+      }
+      if (changed) {
         await saveOrdersToStorage(orders);
-        onResolved(1);
-      } else {
+      }
+
+      if (task.needsOrderPage || (task.needsTracking && !result.tracking)) {
         unresolved.push(task);
+      } else {
+        onResolved(1);
       }
     }
   }
@@ -309,13 +334,13 @@ function createWorkerWindow() {
 async function fetchTrackingNumber(url, service) {
   if (!url) return '';
 
-  const fromFetch = await fetchTrackingByRequest(url, service, null);
-  if (fromFetch) return fromFetch;
+  const fromFetch = await fetchOrderDetails(url, service, null);
+  if (fromFetch.tracking) return fromFetch.tracking;
 
   const worker = await createWorkerWindow();
   try {
-    const fromTab = await fetchTrackingByTab(url, worker, service, null);
-    return fromTab || '';
+    const fromTab = await fetchOrderDetailsByTab(url, worker, service, null);
+    return fromTab.tracking || '';
   } finally {
     if (worker && worker.windowId) {
       await safeRemoveWindow(worker.windowId);
@@ -323,30 +348,31 @@ async function fetchTrackingNumber(url, service) {
   }
 }
 
-async function fetchTrackingByRequest(url, service, jobContext) {
+async function fetchOrderDetails(url, service, jobContext) {
   try {
-    if (isJobCancelled(jobContext)) return '';
+    if (isJobCancelled(jobContext)) return { tracking: '', items: [] };
     await waitForThrottleSlot(FETCH_REQUEST_MIN_DELAY_MS, FETCH_REQUEST_MAX_DELAY_MS);
-    if (isJobCancelled(jobContext)) return '';
+    if (isJobCancelled(jobContext)) return { tracking: '', items: [] };
     const response = await fetch(url, { credentials: 'include' });
-    if (!response.ok) return '';
+    if (!response.ok) return { tracking: '', items: [] };
 
     const html = await response.text();
-    const text = htmlToText(html);
-    return extractTrackingFromText(text, service);
+    const tracking = extractTrackingFromText(htmlToText(html), service);
+    const items = extractItemsFromHtml(html);
+    return { tracking, items };
   } catch (e) {
-    return '';
+    return { tracking: '', items: [] };
   }
 }
 
-async function fetchTrackingByTab(url, worker, service, jobContext) {
+async function fetchOrderDetailsByTab(url, worker, service, jobContext, needsTracking = true) {
   if (!worker || !worker.windowId) {
-    return '';
+    return { tracking: '', items: [] };
   }
 
-  if (isJobCancelled(jobContext)) return '';
+  if (isJobCancelled(jobContext)) return { tracking: '', items: [] };
   await waitForThrottleSlot(TAB_OPEN_MIN_DELAY_MS, TAB_OPEN_MAX_DELAY_MS);
-  if (isJobCancelled(jobContext)) return '';
+  if (isJobCancelled(jobContext)) return { tracking: '', items: [] };
 
   return new Promise((resolve) => {
     chrome.windows.update(worker.windowId, { focused: true }, () => {
@@ -358,11 +384,11 @@ async function fetchTrackingByTab(url, worker, service, jobContext) {
       (tab) => {
         const createErr = chrome.runtime.lastError;
         if (createErr) {
-          resolve('');
+          resolve({ tracking: '', items: [] });
           return;
         }
         if (!tab || !tab.id) {
-          resolve('');
+          resolve({ tracking: '', items: [] });
           return;
         }
 
@@ -375,22 +401,28 @@ async function fetchTrackingByTab(url, worker, service, jobContext) {
           safeRemoveTab(tabId).then(() => resolve(result));
         }
 
-        tryGetTrackingWithRetries(tabId, 25000, 800, service, jobContext).then((tracking) => {
-          cleanup(tracking || '');
+        tryGetDetailsWithRetries(tabId, 25000, 800, service, jobContext, needsTracking).then((details) => {
+          cleanup(details || { tracking: '', items: [] });
         });
       }
     );
   });
 }
 
-async function tryGetTrackingWithRetries(tabId, timeoutMs, intervalMs, service, jobContext) {
+async function tryGetDetailsWithRetries(tabId, timeoutMs, intervalMs, service, jobContext, needsTracking = true) {
   const started = Date.now();
+  let lastItems = [];
+
   while (Date.now() - started < timeoutMs && !isJobCancelled(jobContext)) {
-    const tracking = await executeTrackingScript(tabId, service);
-    if (tracking) return tracking;
+    const result = await executeDetailsScript(tabId, service);
+    if (result.items && result.items.length) {
+      lastItems = result.items;
+      if (!needsTracking) return { tracking: '', items: result.items };
+    }
+    if (result.tracking) return { tracking: result.tracking, items: result.items.length ? result.items : lastItems };
     await delay(intervalMs + randomInt(RETRY_JITTER_MIN_MS, RETRY_JITTER_MAX_MS));
   }
-  return '';
+  return { tracking: '', items: lastItems };
 }
 
 function waitForThrottleSlot(minDelay, maxDelay) {
@@ -444,27 +476,30 @@ function safeRemoveTab(tabId) {
   });
 }
 
-function executeTrackingScript(tabId, service) {
-  return new Promise((resolve) => {
+function executeDetailsScript(tabId, service) {
+  const trackingPromise = new Promise((resolve) => {
     chrome.scripting.executeScript(
-      {
-        target: { tabId, allFrames: true },
-        func: extractTrackingFromPageOnce,
-        args: [service]
-      },
+      { target: { tabId, allFrames: true }, func: extractTrackingFromPageOnce, args: [service] },
       (results) => {
-        if (chrome.runtime.lastError) {
-          resolve('');
-          return;
-        }
-        const tracking =
-          (results || [])
-            .map((item) => (item ? item.result : ''))
-            .find((value) => value && value.length) || '';
+        chrome.runtime.lastError;
+        const tracking = (results || []).map((item) => (item ? item.result : '')).find((v) => v) || '';
         resolve(tracking);
       }
     );
   });
+
+  const itemsPromise = new Promise((resolve) => {
+    chrome.scripting.executeScript(
+      { target: { tabId, allFrames: false }, func: extractItemsFromPageOnce },
+      (results) => {
+        chrome.runtime.lastError;
+        const items = results && results[0] && Array.isArray(results[0].result) ? results[0].result : [];
+        resolve(items);
+      }
+    );
+  });
+
+  return Promise.all([trackingPromise, itemsPromise]).then(([tracking, items]) => ({ tracking, items }));
 }
 
 function extractTrackingFromPageOnce(service) {
@@ -643,6 +678,114 @@ function extractTrackingFromPageOnce(service) {
   return findTracking();
 }
 
+function extractItemsFromPageOnce() {
+  function normalizeText(value) {
+    return (value || '').replace(/[\u00A0\u202F\u2007]/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+
+  function isPriceText(text) {
+    return /^\d+\s*[×xх]\s*[\d\s]+₽$/.test(text);
+  }
+
+  const itemsByName = new Map();
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let node;
+
+  while ((node = walker.nextNode())) {
+    const text = normalizeText(node.nodeValue || '');
+    const match = text.match(/^(\d+)\s*[×xх]\s*[\d\s]+\s*₽$/);
+    if (!match) continue;
+
+    const qty = parseInt(match[1], 10);
+    if (isNaN(qty) || qty < 1 || qty > 9999) continue;
+
+    let container = node.parentElement;
+    let name = '';
+
+    for (let depth = 0; depth < 10 && container; depth++) {
+      if (container.querySelector('img[loading="lazy"]')) {
+        const spans = container.querySelectorAll('span');
+        for (const span of spans) {
+          if (span.children.length > 0) continue;
+          const spanText = normalizeText(span.textContent || '');
+          if (!spanText || spanText.length < 4) continue;
+          if (isPriceText(spanText)) continue;
+          if (/^[Чч]ат$/.test(spanText)) continue;
+          if (/^[\d\s₽]+$/.test(spanText)) continue;
+          name = spanText;
+          break;
+        }
+        if (name) break;
+      }
+      container = container.parentElement;
+    }
+
+    if (name) {
+      const existing = itemsByName.get(name);
+      if (existing) {
+        existing.qty += qty;
+      } else {
+        itemsByName.set(name, { name, qty });
+      }
+    }
+  }
+
+  return Array.from(itemsByName.values());
+}
+
+function extractItemsFromHtml(html) {
+  function decodeHtmlEntities(value) {
+    return (value || '')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#x([0-9a-f]+);/gi, (_m, code) => {
+        const num = parseInt(code, 16);
+        return Number.isNaN(num) ? '' : String.fromCharCode(num);
+      })
+      .replace(/&#(\d+);/g, (_m, code) => {
+        const num = parseInt(code, 10);
+        return Number.isNaN(num) ? '' : String.fromCharCode(num);
+      });
+  }
+
+  const itemsByName = new Map();
+  const priceRegex = /(\d+)\s*[×xх]\s*[\d\s]+₽/g;
+  let match;
+
+  while ((match = priceRegex.exec(html)) !== null) {
+    const qty = parseInt(match[1], 10);
+    if (isNaN(qty) || qty < 1 || qty > 9999) continue;
+
+    const before = html.slice(Math.max(0, match.index - 5000), match.index);
+    const spanMatches = [...before.matchAll(/<span[^>]*>([^<]{4,200})<\/span>/g)];
+    let name = '';
+
+    for (let i = spanMatches.length - 1; i >= 0; i--) {
+      const candidate = normalizeText(decodeHtmlEntities(spanMatches[i][1] || ''));
+      if (!candidate || candidate.length < 4) continue;
+      if (/^\d+\s*[×xх]\s*[\d\s]+₽$/.test(candidate)) continue;
+      if (/^[\d\s₽×xх,]+$/.test(candidate)) continue;
+      if (/^[Чч]ат$/.test(candidate)) continue;
+      name = candidate;
+      break;
+    }
+
+    if (name) {
+      const existing = itemsByName.get(name);
+      if (existing) {
+        existing.qty += qty;
+      } else {
+        itemsByName.set(name, { name, qty });
+      }
+    }
+  }
+
+  return Array.from(itemsByName.values());
+}
+
 function htmlToText(html) {
   return html
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
@@ -713,6 +856,47 @@ function shouldResolveTracking(order) {
   if (order.service === '5Post') return true;
   if (order.service === 'Авито') return !isValidAvitoTracking(cleanDigits(order.trackingNumber || ''));
   return false;
+}
+
+function shouldUpdateTracking(task, currentTracking, nextTracking) {
+  if (!task || !task.needsTracking) return false;
+  if (!nextTracking) return false;
+  return (currentTracking || '') !== nextTracking;
+}
+
+function normalizeItems(items) {
+  if (!Array.isArray(items) || !items.length) return [];
+
+  const map = new Map();
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const name = normalizeText(String(item.name || ''));
+    if (name.length < 2) continue;
+
+    const qty = parseInt(String(item.qty || ''), 10);
+    if (Number.isNaN(qty) || qty < 1 || qty > 9999) continue;
+
+    const existing = map.get(name);
+    if (existing) {
+      existing.qty += qty;
+    } else {
+      map.set(name, { name, qty });
+    }
+  }
+
+  return Array.from(map.values());
+}
+
+function areItemsEqual(left, right) {
+  const a = normalizeItems(left);
+  const b = normalizeItems(right);
+  if (a.length !== b.length) return false;
+
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].name !== b[i].name || a[i].qty !== b[i].qty) return false;
+  }
+
+  return true;
 }
 
 function normalizeText(value) {
